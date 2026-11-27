@@ -129,7 +129,11 @@ function decodePng(bytes) {
     else if (type === 'tRNS') trns = data;
     else if (type === 'IDAT') idat.push(data);
     else if (type === 'IEND') { ended = true; }
-    else throw new Error('unexpected chunk ' + type);
+    else if (type.charCodeAt(0) >= 97 && type.charCodeAt(0) <= 122) {
+      // Unknown ancillary chunk (first letter lowercase: sRGB, pHYs, gAMA,
+      // iCCP, ...): skip it — it carries no pixels. Unknown critical chunks
+      // still throw below.
+    } else throw new Error('unexpected chunk ' + type);
   }
   if (!ended || idat.length === 0) throw new Error('no IEND/IDAT');
   const { width, height, colourType } = header;
@@ -857,10 +861,22 @@ function splitRanges(tok, from, count, depth) {
 // reset, so a block's first rows can still match the previous block).
 function compressBlock(d, m, tier, w) {
   const n = d.length;
-  let { litLens, distLens } = greedyLengths(d, m);
+  // Clamp cross-block matches: cached lengths were measured against the
+  // whole image, so a match near this block's tail can run past the block's
+  // end. Cap each length at the bytes left in the block. Distances are left
+  // alone — the DEFLATE window is continuous across blocks, so a match may
+  // still reach into the previous block.
+  const lenA = new Uint16Array(n), lenB = new Uint16Array(n);
+  for (let i = 0; i < n; i++) {
+    const left = n - i;
+    lenA[i] = m.lenA[i] > left ? left : m.lenA[i];
+    lenB[i] = m.lenB[i] > left ? left : m.lenB[i];
+  }
+  const mc = { lenA, distA: m.distA, lenB, distB: m.distB };
+  let { litLens, distLens } = greedyLengths(d, mc);
   let best = null; // the cheapest token stream seen over the DP rounds
   for (let round = 0; round < tier.rounds; round++) {
-    const tok = optimalParse(d, m, litLens, distLens);
+    const tok = optimalParse(d, mc, litLens, distLens);
     const { litFreq, distFreq, extraBits } = tokenFreqs(tok);
     const emitLit = huffLengths(litFreq, 15);
     const emitDist = huffLengths(distFreq, 15);
@@ -922,14 +938,16 @@ function compressBlock(d, m, tier, w) {
     w.put(1, 2);
     emitTokens(w, tok, FIXED_LL, FIXED_DL, canonicalCodes(FIXED_LL), canonicalCodes(FIXED_DL));
   } else {
-    w.put(isLast ? 1 : 0, 1);
-    w.put(0, 2);
-    w.align();
+    // Stored form: every <=65,535-byte chunk is its own DEFLATE block with
+    // its own header (BFINAL + BTYPE=00), byte-aligned, then LEN/NLEN/data.
     let at = 0;
     while (at < n) {
       const chunk = Math.min(65535, n - at);
-      const lastChunk = at + chunk >= n;
-      void lastChunk;
+      const lastChunk = isLast && at + chunk >= n;
+      w.put(lastChunk ? 1 : 0, 1);
+      w.put(0, 2);
+      w.align();
+      w.bits += (8 - (w.bits % 8)) % 8; // padding bits of the header byte
       w.ensure(chunk + 8);
       w.buf[w.pos++] = chunk & 0xff;
       w.buf[w.pos++] = (chunk >>> 8) & 0xff;
